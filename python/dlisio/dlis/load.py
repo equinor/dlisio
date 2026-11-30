@@ -161,13 +161,18 @@ class FileIndexer:
         Warning: lfp does *not* make physical tell reliable.
             We rely on it anyway.
         """
-        explicits, implicits, broken = core.findoffsets(
-            self.stream, self.error_handler)
-        if len(broken):
+        offsets = core.findoffsets(self.stream, self.error_handler)
+        if len(offsets.broken):
             self.data_end = True
 
         self.open_next_at_tell = self.stream.ptell
-        if not self.stream.eof():
+        if offsets.next_logical_file_ptell >= 0:
+            # findoffsets stopped at the start of a new logical file, and
+            # knows where it physically starts. This is exact, also when
+            # visible records are too small to hold a segment header, where
+            # the physical tell after seeking back is not reliable.
+            self.open_next_at_tell = offsets.next_logical_file_ptell
+        elif not self.stream.eof():
             # rewind only when EOF was detected by reading next LF record
             # substract VR header size for all the files
             # substract additional 12 for TIFed files to be positioned before TM
@@ -175,18 +180,18 @@ class FileIndexer:
             if self.is_tif:
                 self.open_next_at_tell -= 12
 
-        return explicits, implicits
+        return offsets
 
     def parse_logical_file(self):
         """ Parses new logical file
 
         In the process gathers data about the next logical file
         """
-        explicits, implicits = self.index_logical_file()
-        recs = core.extract(self.stream, explicits, self.error_handler)
+        offsets = self.index_logical_file()
+        recs = core.extract(self.stream, offsets.explicits, self.error_handler)
         sets = core.parse_objects(recs, self.error_handler)
         pool = core.pool(sets)
-        fdata = core.findfdata(self.stream, implicits, self.error_handler)
+        fdata = core.findfdata(self.stream, offsets, self.error_handler)
 
         lf = LogicalFile(self.stream, pool, fdata, self.sul, self.error_handler)
         self.logical_files.append(lf)

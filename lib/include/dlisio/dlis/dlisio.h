@@ -309,6 +309,25 @@ DLISIO_API
 int dlis_packflen(const char* fmt, const void* src, int* nread, int* nwrite);
 
 /*
+ * Size of a single value, bounds checked
+ *
+ * Computes the number of bytes the value of type fmt (a single DLIS_FMT_*
+ * character) starting at src occupies, without reading any byte at or past
+ * end.
+ *
+ * Unlike dlis_packflen, this is safe to use on untrusted data: the length
+ * fields of variable-sized types are checked against end before they are
+ * followed. Use it before reading a value with any of the dlis_* functions,
+ * which trust the length fields.
+ *
+ * Returns DLIS_OK and sets size on success, DLIS_TRUNCATED if the value does
+ * not fit between src and end, and DLIS_INVALID_ARGS if fmt is not a valid
+ * format character.
+ */
+DLISIO_API
+int dlis_value_size(char fmt, const char* src, const char* end, int* size);
+
+/*
  * Check if a format string for packing is var-size or fixed-size
  *
  * This function is intended for checking if format strings built from
