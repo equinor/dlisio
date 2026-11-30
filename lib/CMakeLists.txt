@@ -78,6 +78,7 @@ add_executable(test-dlis test/testsuite.cpp
                          test/dlis/types.cpp
                          test/dlis/sul.cpp
                          test/dlis/pack.cpp
+                         test/dlis/valuesize.cpp
 )
 target_compile_options(test-dlis
     BEFORE

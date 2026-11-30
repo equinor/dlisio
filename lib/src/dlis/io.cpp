@@ -6,6 +6,7 @@
 #include <system_error>
 #include <vector>
 #include <map>
+#include <unordered_map>
 
 #include <fmt/core.h>
 #include <fmt/format.h>
@@ -381,9 +382,116 @@ record& extract(dlisio::stream& file, long long tell, long long bytes, record& r
     }
 }
 
+namespace {
+
+/*
+ * The largest possible OBNAME is 4 (origin) + 1 (copy) + 1 + 255 (ident)
+ * bytes. Reading this many bytes from an implicit record is always enough to
+ * determine which object it belongs to.
+ */
+constexpr std::size_t OBNAME_SIZE_MAX = 262;
+
+/*
+ * Cache of fdata keys seen so far in a logical file, keyed on record type +
+ * the raw obname bytes. Files typically have very few distinct frames, so
+ * this avoids constructing (and allocating) a fingerprint for every record.
+ */
+struct fdata_keys {
+    std::unordered_map< std::string, int > ids;
+    std::string scratch;
+
+    int lookup(int type,
+               const char* obname,
+               std::size_t size,
+               std::vector< dl::ident >& fingerprints) noexcept (false) {
+        scratch.assign(1, char(type));
+        scratch.append(obname, size);
+
+        const auto itr = this->ids.find(scratch);
+        if (itr != this->ids.end()) return itr->second;
+
+        int32_t origin;
+        uint8_t copy;
+        int32_t idlen;
+        char id[ 256 ];
+        dlis_obname(obname, &origin, &copy, &idlen, id);
+
+        dl::obname name{ dl::origin{ origin },
+                         dl::ushort{ copy },
+                         dl::ident{ std::string{ id, id + idlen } } };
+
+        const auto settype = type == 0 ? "FRAME" : "NO-FORMAT";
+        const int key = int(fingerprints.size());
+        fingerprints.push_back(name.fingerprint(settype));
+        this->ids.emplace(scratch, key);
+        return key;
+    }
+};
+
+/*
+ * Try to determine the fdata index entry of an implicit record from its first
+ * segment.
+ *
+ * findfdata reads the first OBNAME_SIZE_MAX bytes of an implicit record with
+ * extract(), which may span several segments, and reports any errors it
+ * encounters on the way. To guarantee identical results (including errors),
+ * the record is only resolved here if extract() would not need to look
+ * beyond this segment, and the segment is intact. Anything else is left as
+ * unresolved, and findfdata will process it exactly as before.
+ *
+ * body is the segment body (everything after the LRSH), of which nread bytes
+ * were successfully read.
+ */
+int resolve_fdata(std::uint8_t attrs,
+                  int type,
+                  const char* body,
+                  int bodylen,
+                  std::int64_t nread,
+                  fdata_keys& keys,
+                  std::vector< dl::ident >& fingerprints) noexcept (false) {
+    const auto unresolved = stream_offsets::fdata_unresolved;
+
+    if (nread != bodylen) return unresolved;
+
+    int trim = 0;
+    const auto err = dlis_trim_record_segment(attrs,
+                                              body,
+                                              body + bodylen,
+                                              &trim);
+    if (err != DLIS_OK) return unresolved;
+
+    const std::size_t size = bodylen - trim;
+    const bool has_successor = attrs & DLIS_SEGATTR_SUCCSEG;
+    if (has_successor and size < OBNAME_SIZE_MAX) return unresolved;
+
+    if (attrs & DLIS_SEGATTR_ENCRYPT) return stream_offsets::fdata_skip;
+    if (type != 0 and type != 1)      return stream_offsets::fdata_skip;
+    if (size == 0)                    return stream_offsets::fdata_skip;
+
+    /*
+     * Make sure the full obname is inside the segment before decoding it.
+     * Corrupted obnames are left to findfdata, which reports them.
+     */
+    const auto b0 = std::uint8_t(body[0]);
+    std::size_t obname_size = (b0 & 0x80) == 0 ? 1
+                            : (b0 & 0x40) == 0 ? 2
+                            : 4;
+    obname_size += 2; // copy number + ident length
+    if (obname_size > size) return unresolved;
+    obname_size += std::uint8_t(body[obname_size - 1]);
+    if (obname_size > size) return unresolved;
+
+    return keys.lookup(type, body, obname_size, fingerprints);
+}
+
+}
+
 stream_offsets findoffsets( dlisio::stream& file, dl::error_handler& errorhandler)
 noexcept (false) {
     stream_offsets ofs;
+    fdata_keys keys;
+    std::vector< char > body;
+    int pending_fdata = stream_offsets::fdata_unresolved;
 
     std::int64_t lr_offset = 0;
     std::int64_t lrs_offset = 0;
@@ -412,6 +520,13 @@ noexcept (false) {
     file.seek(lrs_offset);
 
     while (true) {
+        /*
+         * The previous segment has been read completely, but nothing of this
+         * one, so the physical tell is where this segment (or the visible
+         * record that contains it) starts. Should this segment start a new
+         * logical file, that's where it must be opened.
+         */
+        const auto lrsh_ptell = file.ptell();
         try {
             read = file.read(buffer, DLIS_LRSH_SIZE);
         } catch (std::exception& e) {
@@ -481,52 +596,81 @@ noexcept (false) {
 
                 // seek to assure handle is in the right place to read next LF
                 file.seek( lrs_offset );
+                ofs.next_logical_file_ptell = lrsh_ptell;
                 break;
             }
         }
 
+        const bool first_segment = lrs_offset == lr_offset;
         has_successor = attrs & DLIS_SEGATTR_SUCCSEG;
         lrs_offset += len;
 
         /*
-         * Skip the segment by moving the cursor to the next offset.
-         * Seek operation alone isn't enough to correctly set EOF. To make sure
-         * record is not truncated, read its last byte instead of seeking
-         * to the new offset.
+         * Skip the segment by reading its body. Reading sequentially is much
+         * cheaper than seeking past the segment, as every seek goes all the
+         * way down to the underlying file and (typically) discards its
+         * buffer. Reading also correctly sets EOF, and detects truncated
+         * segments.
          *
          * Note that lfp returns UNEXPECTED_EOF for cfile when truncation
          * happens inside of declared data
          * TODO: assure behavior for other io types
          */
-
-        char tmp;
+        const int bodylen = len - DLIS_LRSH_SIZE;
+        body.resize(bodylen);
+        std::int64_t nread = -1;
+        bool body_ok = true;
         try {
-            file.seek(lrs_offset - 1);
-        } catch (std::exception& e) {
-            handle(e.what());
-            break;
-        }
-        try {
-            file.read(&tmp, 1);
-        } catch (const std::runtime_error& e) {
-            const auto problem = "File truncated in Logical Record Segment";
-            handle(problem);
-            break;
+            nread = file.read(body.data(), bodylen);
+        } catch (const std::exception&) {
+            body_ok = false;
         }
 
+        if (not body_ok) {
+            /*
+             * The segment is broken. Diagnose it by seeking to, and reading,
+             * its last byte, as that distinguishes broken visible records
+             * (seek fails) from truncated segments (read fails), and gives
+             * consistent diagnostics.
+             */
+            nread = -1;
+            char tmp;
+            try {
+                file.seek(lrs_offset - 1);
+            } catch (std::exception& e) {
+                handle(e.what());
+                break;
+            }
+            try {
+                file.read(&tmp, 1);
+            } catch (const std::runtime_error& e) {
+                const auto problem = "File truncated in Logical Record Segment";
+                handle(problem);
+                break;
+            }
+        }
+
+        /*
+         * Index the frame data on the fly when possible. We are already
+         * positioned at the OBNAME, which saves findfdata from having to
+         * visit the record again.
+         */
+        if (first_segment) {
+            pending_fdata = stream_offsets::fdata_unresolved;
+            if (not isexplicit) {
+                pending_fdata = resolve_fdata(attrs, type, body.data(),
+                                              bodylen, nread,
+                                              keys, ofs.fingerprints);
+            }
+        }
 
         if (not (has_successor)) {
-            if (isexplicit)
+            if (isexplicit) {
                 ofs.explicits.push_back( lr_offset );
-            /*
-             * Consider doing fdata-indexing on the fly as we are now at the
-             * correct offset to read the OBNAME. That would mean we only
-             * need to traverse the file a single time to index it.
-             * Additionally it would make the caller code from python way
-             * nicer.
-             */
-            else
+            } else {
                 ofs.implicits.push_back( lr_offset );
+                ofs.fdata.push_back( pending_fdata );
+            }
 
             lr_offset = lrs_offset;
         }
@@ -534,16 +678,19 @@ noexcept (false) {
     return ofs;
 }
 
-std::map< dl::ident, std::vector< long long > >
-findfdata(dlisio::stream& file, const std::vector< long long >& tells,
-dl::error_handler& errorhandler) noexcept (false) {
-    std::map< dl::ident, std::vector< long long > > xs;
+namespace {
 
-    constexpr std::size_t OBNAME_SIZE_MAX = 262;
+using fdata_map = std::map< dl::ident, std::vector< long long > >;
 
-    record rec;
-    rec.data.reserve( OBNAME_SIZE_MAX );
-
+/*
+ * Read the obname of the implicit record at tell, and add the record to the
+ * fdata index.
+ */
+void index_implicit(dlisio::stream& file,
+                    long long tell,
+                    record& rec,
+                    fdata_map& xs,
+                    dl::error_handler& errorhandler) noexcept (false) {
     const auto handle = [&]( const std::string& problem ) {
         const auto context = "dlis::findfdata: Indexing implicit records";
         const auto abs_tell = "Physical tell (end of the record): {} (dec)";
@@ -552,40 +699,96 @@ dl::error_handler& errorhandler) noexcept (false) {
                          "Record is skipped", debug);
     };
 
-    for (auto tell : tells) {
-        try {
-            extract(file, tell, OBNAME_SIZE_MAX, rec, errorhandler);
-        } catch (std::exception& e) {
-            handle(e.what());
-            continue;
-        }
-
-        if (rec.isencrypted()) continue;
-        if (rec.type != 0 and rec.type != 1) continue;
-        if (rec.data.size() == 0) continue;
-
-        int32_t origin;
-        uint8_t copy;
-        int32_t idlen;
-        char id[ 256 ];
-        const char* cur = dlis_obname(rec.data.data(), &origin, &copy, &idlen, id);
-
-        std::size_t obname_size = cur - rec.data.data();
-        if (obname_size > rec.data.size()) {
-            const auto problem =
-                "fdata record corrupted, error on reading obname";
-            handle(problem);
-            continue;
-        }
-        dl::obname tmp{ dl::origin{ origin },
-                        dl::ushort{ copy },
-                        dl::ident{ std::string{ id, id + idlen } } };
-
-        if (rec.type == 0)
-            xs[tmp.fingerprint("FRAME")].push_back( tell );
-        if (rec.type == 1)
-            xs[tmp.fingerprint("NO-FORMAT")].push_back( tell );
+    try {
+        extract(file, tell, OBNAME_SIZE_MAX, rec, errorhandler);
+    } catch (std::exception& e) {
+        handle(e.what());
+        return;
     }
+
+    if (rec.isencrypted()) return;
+    if (rec.type != 0 and rec.type != 1) return;
+    if (rec.data.size() == 0) return;
+
+    const auto* begin = rec.data.data();
+    const auto* end   = begin + rec.data.size();
+    int obname_size;
+    if (dlis_value_size(DLIS_FMT_OBNAME, begin, end, &obname_size)
+        != DLIS_OK) {
+        const auto problem =
+            "fdata record corrupted, error on reading obname";
+        handle(problem);
+        return;
+    }
+
+    int32_t origin;
+    uint8_t copy;
+    int32_t idlen;
+    char id[ 256 ];
+    dlis_obname(begin, &origin, &copy, &idlen, id);
+    dl::obname tmp{ dl::origin{ origin },
+                    dl::ushort{ copy },
+                    dl::ident{ std::string{ id, id + idlen } } };
+
+    if (rec.type == 0)
+        xs[tmp.fingerprint("FRAME")].push_back( tell );
+    if (rec.type == 1)
+        xs[tmp.fingerprint("NO-FORMAT")].push_back( tell );
+}
+
+}
+
+std::map< dl::ident, std::vector< long long > >
+findfdata(dlisio::stream& file, const std::vector< long long >& tells,
+dl::error_handler& errorhandler) noexcept (false) {
+    fdata_map xs;
+
+    record rec;
+    rec.data.reserve( OBNAME_SIZE_MAX );
+
+    for (auto tell : tells)
+        index_implicit(file, tell, rec, xs, errorhandler);
+
+    return xs;
+}
+
+std::map< dl::ident, std::vector< long long > >
+findfdata(dlisio::stream& file, const stream_offsets& ofs,
+dl::error_handler& errorhandler) noexcept (false) {
+    if (ofs.fdata.size() != ofs.implicits.size())
+        return findfdata(file, ofs.implicits, errorhandler);
+
+    fdata_map xs;
+
+    record rec;
+    rec.data.reserve( OBNAME_SIZE_MAX );
+
+    /*
+     * Records are visited in file order, both resolved and unresolved ones,
+     * so that the offsets for every key are in file order, and errors are
+     * reported in the same order as by findfdata(file, tells, errorhandler).
+     *
+     * std::map never invalidates pointers to its elements, so the entries
+     * for the resolved keys can be cached.
+     */
+    std::vector< std::vector< long long >* > entries(ofs.fingerprints.size());
+
+    for (std::size_t i = 0; i < ofs.implicits.size(); ++i) {
+        const auto tell = ofs.implicits[i];
+        const auto key  = ofs.fdata[i];
+
+        if (key == stream_offsets::fdata_skip) continue;
+
+        if (key == stream_offsets::fdata_unresolved) {
+            index_implicit(file, tell, rec, xs, errorhandler);
+            continue;
+        }
+
+        auto*& entry = entries.at(key);
+        if (not entry) entry = &xs[ofs.fingerprints[key]];
+        entry->push_back(tell);
+    }
+
     return xs;
 }
 

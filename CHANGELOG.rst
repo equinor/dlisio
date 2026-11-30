@@ -6,6 +6,38 @@ complete overview of changes, please refer to the git log.
 The format is based on `Keep a Changelog`_,
 but most notably, without sectioning changes into type-of-change.
 
+Unreleased
+----------
+* dlis.load is significantly faster: logical records and frame data are now
+  indexed in a single sequential pass over the file. Loading a 91 MB file
+  with 644k frame data records went from 2.2s to 0.27s. Loaded data and
+  reported errors are unchanged
+* Frame.curves is significantly faster for frames with many numeric
+  samples: consecutive fixed-size numeric samples are now decoded in bulk.
+  Reading a frame of 104k rows with 1641 samples each (685 MB) went from
+  9.5s to 2.4s. Curve data and reported errors are unchanged
+* Fixed Frame.curves reading past the end of truncated or corrupted frame
+  data records with string, obname, objref, attref, dtime and
+  fsing1/fsing2/fdoub1/fdoub2 samples. This could give garbage values,
+  misleading errors or crash the process. Such frames are now reported as
+  "corrupted record: fmtstr would read past end" and skipped, like frames
+  with numeric samples
+* Fixed parsing of object sets (explicitly formatted logical records)
+  reading past the end of truncated or corrupted records. Corrupted length
+  fields or counts could produce objects with garbage values, make find()
+  hang, or crash the process. Parsing now stops with "unexpected
+  end-of-record", keeping the objects that were complete
+* Fixed locating the next logical file when visible records are too small
+  to hold a logical record segment header. The next logical file was opened
+  at the wrong offset
+* Added dlis_value_size to the C API, which computes the size of a value
+  without reading past the end of a buffer
+* Added tests for indexing of logical records and frame data, for reading
+  curves from frames with mixed representation codes, array channels and
+  truncated records, and for parsing truncated and corrupted object sets
+* These changes were developed with AI assistance, using Claude Code with
+  the Claude Opus 5.5 model
+
 1.0.5_ - 2026.11.06
 -------------------
 * Prebuilt wheels for Python 3.15

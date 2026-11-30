@@ -451,11 +451,76 @@ const char* cast( const char* xs,
     return xs;
 }
 
-const char* repcode(const char* xs, dl::object_attribute& attr )
+/*
+ * Bounds checked reads
+ *
+ * The cast functions above trust the data, i.e. they follow length fields
+ * and counts without knowing where the record ends. Every read from a record
+ * must go through these overloads instead, which check that the value fits
+ * in the record before reading it. Values that don't fit raise the same
+ * error as other premature ends of records.
+ */
+char fmt_of( dl::representation_code reprc ) noexcept (false) {
+    using rpc = dl::representation_code;
+    switch (reprc) {
+        case rpc::fshort: return DLIS_FMT_FSHORT;
+        case rpc::fsingl: return DLIS_FMT_FSINGL;
+        case rpc::fsing1: return DLIS_FMT_FSING1;
+        case rpc::fsing2: return DLIS_FMT_FSING2;
+        case rpc::isingl: return DLIS_FMT_ISINGL;
+        case rpc::vsingl: return DLIS_FMT_VSINGL;
+        case rpc::fdoubl: return DLIS_FMT_FDOUBL;
+        case rpc::fdoub1: return DLIS_FMT_FDOUB1;
+        case rpc::fdoub2: return DLIS_FMT_FDOUB2;
+        case rpc::csingl: return DLIS_FMT_CSINGL;
+        case rpc::cdoubl: return DLIS_FMT_CDOUBL;
+        case rpc::sshort: return DLIS_FMT_SSHORT;
+        case rpc::snorm:  return DLIS_FMT_SNORM;
+        case rpc::slong:  return DLIS_FMT_SLONG;
+        case rpc::ushort: return DLIS_FMT_USHORT;
+        case rpc::unorm:  return DLIS_FMT_UNORM;
+        case rpc::ulong:  return DLIS_FMT_ULONG;
+        case rpc::uvari:  return DLIS_FMT_UVARI;
+        case rpc::ident:  return DLIS_FMT_IDENT;
+        case rpc::ascii:  return DLIS_FMT_ASCII;
+        case rpc::dtime:  return DLIS_FMT_DTIME;
+        case rpc::origin: return DLIS_FMT_ORIGIN;
+        case rpc::obname: return DLIS_FMT_OBNAME;
+        case rpc::objref: return DLIS_FMT_OBJREF;
+        case rpc::attref: return DLIS_FMT_ATTREF;
+        case rpc::status: return DLIS_FMT_STATUS;
+        case rpc::units:  return DLIS_FMT_UNITS;
+        default:
+            throw std::invalid_argument("fmt_of: invalid representation code");
+    }
+}
+
+void check_fits( const char* xs, const char* end, char fmt ) noexcept (false) {
+    int size;
+    if (dlis_value_size( fmt, xs, end, &size ) != DLIS_OK)
+        throw std::out_of_range( "unexpected end-of-record" );
+}
+
+template < typename T >
+const char* cast( const char* xs, const char* end, T& out ) noexcept (false) {
+    check_fits( xs, end, fmt_of( dl::typeinfo< T >::reprc ) );
+    return cast( xs, out );
+}
+
+const char* cast( const char* xs,
+                  const char* end,
+                  dl::representation_code& reprc ) noexcept (false) {
+    check_fits( xs, end, DLIS_FMT_USHORT );
+    return cast( xs, reprc );
+}
+
+const char* repcode(const char* xs,
+                    const char* end,
+                    dl::object_attribute& attr )
 noexcept (false) {
     dl::representation_code& reprc = attr.reprc;
 
-    auto cur = cast(xs, reprc);
+    auto cur = cast(xs, end, reprc);
     if (reprc == dl::representation_code::undef) {
         // retrieve value again for reporting, as it is lost
         dl::ushort x{ 0 };
@@ -478,12 +543,18 @@ noexcept (false) {
 template < typename T >
 const char* extract( std::vector< T >& vec,
                      std::int32_t count,
-                     const char* xs ) noexcept (false) {
+                     const char* xs,
+                     const char* end ) noexcept (false) {
 
+    /*
+     * Every element is at least one byte, and is checked against the end of
+     * the record. A corrupted count therefore can't make this loop run longer
+     * than there are bytes in the record.
+     */
     T elem;
     std::vector< T > tmp;
     for( std::int32_t i = 0; i < count; ++i ) {
-        xs = cast( xs, elem );
+        xs = cast( xs, end, elem );
         tmp.push_back( std::move( elem ) );
     }
 
@@ -496,7 +567,9 @@ std::vector< T >& reset( dl::value_vector& value ) noexcept (false) {
     return value.emplace< std::vector< T > >();
 }
 
-const char* elements( const char* xs, dl::object_attribute& attr ) {
+const char* elements( const char* xs,
+                      const char* end,
+                      dl::object_attribute& attr ) {
     const auto reprc = attr.reprc;
     dl::value_vector& vec = attr.value;
     const auto n = dl::decay( attr.count );
@@ -508,33 +581,33 @@ const char* elements( const char* xs, dl::object_attribute& attr ) {
 
     using rpc = dl::representation_code;
     switch (reprc) {
-        case rpc::fshort: return extract( reset< dl::fshort >( vec ), n, xs );
-        case rpc::fsingl: return extract( reset< dl::fsingl >( vec ), n, xs );
-        case rpc::fsing1: return extract( reset< dl::fsing1 >( vec ), n, xs );
-        case rpc::fsing2: return extract( reset< dl::fsing2 >( vec ), n, xs );
-        case rpc::isingl: return extract( reset< dl::isingl >( vec ), n, xs );
-        case rpc::vsingl: return extract( reset< dl::vsingl >( vec ), n, xs );
-        case rpc::fdoubl: return extract( reset< dl::fdoubl >( vec ), n, xs );
-        case rpc::fdoub1: return extract( reset< dl::fdoub1 >( vec ), n, xs );
-        case rpc::fdoub2: return extract( reset< dl::fdoub2 >( vec ), n, xs );
-        case rpc::csingl: return extract( reset< dl::csingl >( vec ), n, xs );
-        case rpc::cdoubl: return extract( reset< dl::cdoubl >( vec ), n, xs );
-        case rpc::sshort: return extract( reset< dl::sshort >( vec ), n, xs );
-        case rpc::snorm : return extract( reset< dl::snorm  >( vec ), n, xs );
-        case rpc::slong : return extract( reset< dl::slong  >( vec ), n, xs );
-        case rpc::ushort: return extract( reset< dl::ushort >( vec ), n, xs );
-        case rpc::unorm : return extract( reset< dl::unorm  >( vec ), n, xs );
-        case rpc::ulong : return extract( reset< dl::ulong  >( vec ), n, xs );
-        case rpc::uvari : return extract( reset< dl::uvari  >( vec ), n, xs );
-        case rpc::ident:  return extract( reset< dl::ident  >( vec ), n, xs );
-        case rpc::ascii : return extract( reset< dl::ascii  >( vec ), n, xs );
-        case rpc::dtime : return extract( reset< dl::dtime  >( vec ), n, xs );
-        case rpc::origin: return extract( reset< dl::origin >( vec ), n, xs );
-        case rpc::obname: return extract( reset< dl::obname >( vec ), n, xs );
-        case rpc::objref: return extract( reset< dl::objref >( vec ), n, xs );
-        case rpc::attref: return extract( reset< dl::attref >( vec ), n, xs );
-        case rpc::status: return extract( reset< dl::status >( vec ), n, xs );
-        case rpc::units : return extract( reset< dl::units  >( vec ), n, xs );
+        case rpc::fshort: return extract( reset< dl::fshort >( vec ), n, xs, end );
+        case rpc::fsingl: return extract( reset< dl::fsingl >( vec ), n, xs, end );
+        case rpc::fsing1: return extract( reset< dl::fsing1 >( vec ), n, xs, end );
+        case rpc::fsing2: return extract( reset< dl::fsing2 >( vec ), n, xs, end );
+        case rpc::isingl: return extract( reset< dl::isingl >( vec ), n, xs, end );
+        case rpc::vsingl: return extract( reset< dl::vsingl >( vec ), n, xs, end );
+        case rpc::fdoubl: return extract( reset< dl::fdoubl >( vec ), n, xs, end );
+        case rpc::fdoub1: return extract( reset< dl::fdoub1 >( vec ), n, xs, end );
+        case rpc::fdoub2: return extract( reset< dl::fdoub2 >( vec ), n, xs, end );
+        case rpc::csingl: return extract( reset< dl::csingl >( vec ), n, xs, end );
+        case rpc::cdoubl: return extract( reset< dl::cdoubl >( vec ), n, xs, end );
+        case rpc::sshort: return extract( reset< dl::sshort >( vec ), n, xs, end );
+        case rpc::snorm : return extract( reset< dl::snorm  >( vec ), n, xs, end );
+        case rpc::slong : return extract( reset< dl::slong  >( vec ), n, xs, end );
+        case rpc::ushort: return extract( reset< dl::ushort >( vec ), n, xs, end );
+        case rpc::unorm : return extract( reset< dl::unorm  >( vec ), n, xs, end );
+        case rpc::ulong : return extract( reset< dl::ulong  >( vec ), n, xs, end );
+        case rpc::uvari : return extract( reset< dl::uvari  >( vec ), n, xs, end );
+        case rpc::ident:  return extract( reset< dl::ident  >( vec ), n, xs, end );
+        case rpc::ascii : return extract( reset< dl::ascii  >( vec ), n, xs, end );
+        case rpc::dtime : return extract( reset< dl::dtime  >( vec ), n, xs, end );
+        case rpc::origin: return extract( reset< dl::origin >( vec ), n, xs, end );
+        case rpc::obname: return extract( reset< dl::obname >( vec ), n, xs, end );
+        case rpc::objref: return extract( reset< dl::objref >( vec ), n, xs, end );
+        case rpc::attref: return extract( reset< dl::attref >( vec ), n, xs, end );
+        case rpc::status: return extract( reset< dl::status >( vec ), n, xs, end );
+        case rpc::units : return extract( reset< dl::units  >( vec ), n, xs, end );
         default: {
             const auto msg = "unable to interpret attribute: "
                              "unknown representation code {}";
@@ -698,11 +771,11 @@ const char* object_set::parse_template(const char* cur) noexcept (false) {
             this->log.push_back(err);
         }
 
-                         cur = cast( cur, attr.label );
-        if (flags.count) cur = cast( cur, attr.count );
-        if (flags.reprc) cur = repcode( cur, attr );
-        if (flags.units) cur = cast( cur, attr.units );
-        if (flags.value) cur = elements( cur, attr );
+                         cur = cast( cur, end, attr.label );
+        if (flags.count) cur = cast( cur, end, attr.count );
+        if (flags.reprc) cur = repcode( cur, end, attr );
+        if (flags.units) cur = cast( cur, end, attr.units );
+        if (flags.value) cur = elements( cur, end, attr );
         attr.invariant = flags.invariant;
 
         this->tmpl.push_back( std::move( attr ) );
@@ -921,7 +994,7 @@ const char* object_set::parse_objects(const char* cur) noexcept (false) {
             current.log.push_back(err);
         }
 
-        cur = cast( cur, current.object_name );
+        cur = cast( cur, end, current.object_name );
 
         for (const auto& template_attr : tmpl) {
             if (template_attr.invariant) continue;
@@ -966,10 +1039,10 @@ const char* object_set::parse_objects(const char* cur) noexcept (false) {
                 attr.log.push_back(err);
             }
 
-            if (flags.count) cur = cast( cur, attr.count );
-            if (flags.reprc) cur = repcode( cur, attr );
-            if (flags.units) cur = cast( cur, attr.units );
-            if (flags.value) cur = elements( cur, attr );
+            if (flags.count) cur = cast( cur, end, attr.count );
+            if (flags.reprc) cur = repcode( cur, end, attr );
+            if (flags.units) cur = cast( cur, end, attr.units );
+            if (flags.value) cur = elements( cur, end, attr );
 
             const auto count = dl::decay( attr.count );
 
@@ -1097,8 +1170,8 @@ const char* object_set::parse_set_component(const char* cur) noexcept (false) {
         this->log.push_back(err);
     }
 
-                    cur = cast( cur, tmp_type );
-    if (flags.name) cur = cast( cur, tmp_name );
+                    cur = cast( cur, end, tmp_type );
+    if (flags.name) cur = cast( cur, end, tmp_name );
 
     this->type = tmp_type;
     this->name = tmp_name;

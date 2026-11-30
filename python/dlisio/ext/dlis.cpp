@@ -273,9 +273,35 @@ void assert_overflow(const char* ptr, const char* end, int skip) {
     }
 }
 
+/*
+ * The number of bytes that the sample of type f at ptr occupies, computed
+ * without reading at or past end. Throws (like assert_overflow) if the sample
+ * does not fit between ptr and end.
+ *
+ * The dlis_* functions used to read samples trust the length fields in the
+ * data, so this must be checked before reading any sample. Otherwise a
+ * truncated (or corrupted) record makes them read past the end of the record.
+ */
+std::size_t sample_size(char f, const char* ptr, const char* end)
+noexcept (false) {
+    int size = 0;
+    const auto err = dlis_value_size(f, ptr, end, &size);
+    if (err == DLIS_TRUNCATED) {
+        /* reports the error exactly like assert_overflow */
+        const auto available = end > ptr ? int(end - ptr) : 0;
+        assert_overflow(ptr, end, available + 1);
+    }
+    if (err != DLIS_OK)
+        throw std::invalid_argument("read_fdata: invalid format character");
+    return std::size_t(size);
+}
+
 void read_curve_sample(const char* f, const char*& ptr, const char* end,
                       unsigned char*& dst)
 {
+    /* never read past the end of the record, see sample_size */
+    sample_size(*f, ptr, end);
+
     /*
      * Reads to dst buffer a singular curve where:
      *    f   - current fmt character
@@ -527,15 +553,121 @@ void read_curve_sample(const char* f, const char*& ptr, const char* end,
     ptr += src_skip;
 }
 
-void read_fdata_frame(const char* fmt, const char*& ptr, const char* end,
-                      unsigned char*& dst) noexcept (false) {
-    for (auto* f = fmt; *f; ++f) {
-        read_curve_sample(f, ptr, end, dst);
+/*
+ * A frame format string, compiled into a sequence of steps.
+ *
+ * Consecutive fixed-size numeric samples are grouped into a single step,
+ * which is bounds checked once and unpacked with a single dlis_packf call.
+ * For frames with many (or wide) numeric channels this avoids the per-sample
+ * dispatch and bounds check, which otherwise dominates the time spent reading
+ * curves.
+ *
+ * Every other sample (variable-sized, or materialized as a python object) is
+ * its own step, and is read by read_curve_sample, exactly as before.
+ */
+class frame_plan {
+public:
+    explicit frame_plan(const char* fmt) noexcept (false) {
+        for (auto* f = fmt; *f; ++f) {
+            if (!fixed_size_numeric(*f)) {
+                this->flush();
+                step s;
+                s.sample = f;
+                this->steps.push_back(s);
+                continue;
+            }
+
+            /*
+             * The size of fixed-size types does not depend on the data, so
+             * any buffer that is large enough (the largest, CDOUBL, is 16
+             * bytes) gives the correct size.
+             */
+            const char single[] = { *f, '\0' };
+            const char zeros[16] = {};
+            int src_size, dst_size;
+            dlis_packflen(single, zeros, &src_size, &dst_size);
+
+            this->run_fmt.push_back(*f);
+            this->run_src += src_size;
+            this->run_dst += dst_size;
+        }
+        this->flush();
     }
-}
+
+    void read(const char*& ptr, const char* end, unsigned char*& dst) const
+    noexcept (false) {
+        for (const auto& s : this->steps) {
+            if (s.sample) {
+                read_curve_sample(s.sample, ptr, end, dst);
+                continue;
+            }
+
+            /*
+             * Like read_curve_sample, a sample that would read past the end
+             * of the record is an error. The row is discarded by the caller
+             * when that happens, so it doesn't matter that no sample in this
+             * step was written.
+             */
+            assert_overflow(ptr, end, s.src_size);
+            dlis_packf(s.fmt.c_str(), ptr, dst);
+            ptr += s.src_size;
+            dst += s.dst_size;
+        }
+    }
+
+private:
+    struct step {
+        /* a single sample, read by read_curve_sample */
+        const char* sample = nullptr;
+
+        /* a run of fixed-size numeric samples */
+        std::string fmt;
+        int src_size = 0;
+        int dst_size = 0;
+    };
+
+    static bool fixed_size_numeric(char f) noexcept (true) {
+        switch (f) {
+            case DLIS_FMT_FSHORT:
+            case DLIS_FMT_FSINGL:
+            case DLIS_FMT_ISINGL:
+            case DLIS_FMT_VSINGL:
+            case DLIS_FMT_FDOUBL:
+            case DLIS_FMT_CSINGL:
+            case DLIS_FMT_CDOUBL:
+            case DLIS_FMT_SSHORT:
+            case DLIS_FMT_SNORM:
+            case DLIS_FMT_SLONG:
+            case DLIS_FMT_USHORT:
+            case DLIS_FMT_UNORM:
+            case DLIS_FMT_ULONG:
+            case DLIS_FMT_STATUS:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void flush() noexcept (false) {
+        if (this->run_fmt.empty()) return;
+        step s;
+        s.fmt = this->run_fmt;
+        s.src_size = this->run_src;
+        s.dst_size = this->run_dst;
+        this->steps.push_back(std::move(s));
+        this->run_fmt.clear();
+        this->run_src = 0;
+        this->run_dst = 0;
+    }
+
+    std::vector< step > steps;
+    std::string run_fmt;
+    int run_src = 0;
+    int run_dst = 0;
+};
 
 void read_fdata_record(const char* pre_fmt,
-                       const char* fmt,
+                       const frame_plan& plan,
                        const char* post_fmt,
                        const char* ptr,
                        const char* end,
@@ -559,7 +691,7 @@ noexcept (false) {
         assert_overflow(ptr, end, src_skip);
         ptr += src_skip;
 
-        read_fdata_frame(fmt, ptr, end, dst);
+        plan.read(ptr, end, dst);
 
         dlis_packflen(post_fmt, ptr, &src_skip, nullptr);
         assert_overflow(ptr, end, src_skip);
@@ -658,11 +790,17 @@ noexcept (false) {
                          "Record is skipped", debug);
     };
 
+    const frame_plan plan(fmt);
+
+    /* reuse the record buffer, as there are often very many records */
+    dl::record record;
+    record.data.reserve( 8192 );
+    const auto all_bytes = std::numeric_limits< long long >::max();
+
     for (auto i : indices) {
         /* get record */
-        dl::record record;
         try {
-            record = dl::extract(file, i, errorhandler);
+            dl::extract(file, i, all_bytes, record, errorhandler);
         } catch (std::exception& e) {
             handle(e.what());
             continue;
@@ -677,12 +815,18 @@ noexcept (false) {
         const auto* end = ptr + record.data.size();
 
         /* read fingerprint */
+        try {
+            sample_size(DLIS_FMT_OBNAME, ptr, end);
+        } catch (std::exception& e) {
+            handle(e.what());
+            continue;
+        }
         std::int32_t origin;
         std::uint8_t copy;
         ptr = dlis_obname(ptr, &origin, &copy, nullptr, nullptr);
 
         try {
-            read_fdata_record(pre_fmt, fmt, post_fmt, ptr, end, dst, frames,
+            read_fdata_record(pre_fmt, plan, post_fmt, ptr, end, dst, frames,
                               itemsize, allocated_rows, resize);
         } catch (std::exception& e) {
             handle(e.what());
@@ -723,10 +867,25 @@ py::bytes read_noform(dlisio::stream& file,
         }
 
         /* read obname */
+        const auto* begin = rec.data.data();
+        const auto* end   = begin + rec.data.size();
+        int obname_len;
+        if (dlis_value_size(DLIS_FMT_OBNAME, begin, end, &obname_len)
+            != DLIS_OK) {
+            const auto context =
+                "dlis::read_noform: Reading raw bytes from record";
+            const auto debug = "Physical tell (end of the record): " +
+                               std::to_string(file.ptell()) + " (dec)";
+            errorhandler.log(dl::error_severity::CRITICAL, context,
+                             "corrupted record: obname would read past end",
+                             "", "Data part is skipped", debug);
+            continue;
+        }
+
         std::int32_t origin;
         std::uint8_t copy;
         const auto ptr =
-            dlis_obname(rec.data.data(), &origin, &copy, nullptr, nullptr);
+            dlis_obname(begin, &origin, &copy, nullptr, nullptr);
 
         const auto prevsize = noform.size();
         const std::size_t obname_size = ptr - rec.data.data();
@@ -1059,13 +1218,27 @@ void init_dlis_extension(py::module_ &m) {
 
     m.def( "findsul", dl::findsul );
     m.def( "findvrl", dl::findvrl );
-    m.def("findfdata", dl::findfdata);
+    py::class_< dl::stream_offsets >( m, "stream_offsets" )
+        .def_readonly( "explicits", &dl::stream_offsets::explicits )
+        .def_readonly( "implicits", &dl::stream_offsets::implicits )
+        .def_readonly( "broken",    &dl::stream_offsets::broken )
+        .def_readonly( "next_logical_file_ptell",
+                       &dl::stream_offsets::next_logical_file_ptell )
+    ;
 
-    m.def( "findoffsets", []( dlisio::stream& file,
-                              dl::error_handler& errorhandler) {
-        const auto ofs = dl::findoffsets( file, errorhandler );
-        return py::make_tuple( ofs.explicits, ofs.implicits, ofs.broken );
-    });
+    using fdata_index = std::map< dl::ident, std::vector< long long > >;
+    m.def("findfdata",
+        static_cast< fdata_index (*)( dlisio::stream&,
+                                      const dl::stream_offsets&,
+                                      dl::error_handler& ) >(dl::findfdata)
+    );
+    m.def("findfdata",
+        static_cast< fdata_index (*)( dlisio::stream&,
+                                      const std::vector< long long >&,
+                                      dl::error_handler& ) >(dl::findfdata)
+    );
+
+    m.def( "findoffsets", dl::findoffsets );
 
 
     py::class_< dl::matcher, Pymatcher >( m, "matcher")

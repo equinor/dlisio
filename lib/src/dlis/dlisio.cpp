@@ -757,6 +757,109 @@ int dlis_packflen(const char* fmt, const void* src, int* nread, int* nwrite) {
     return DLIS_OK;
 }
 
+int dlis_value_size(char fmt, const char* src, const char* end, int* size) {
+    if (!src || !end) return DLIS_INVALID_ARGS;
+
+    const std::int64_t available = end > src ? end - src : 0;
+    std::int64_t n = 0;
+    bool fits = true;
+
+    /* every step checks that the bytes it is about to look at are inside */
+    const auto need = [&](std::int64_t bytes) {
+        if (fits && available - n < bytes) fits = false;
+        return fits;
+    };
+    const auto byte_at = [&](std::int64_t i) {
+        return static_cast< std::uint8_t >(src[i]);
+    };
+    const auto skip_uvari = [&] {
+        if (!need(1)) return;
+        const auto b = byte_at(n);
+        const std::int64_t len = (b & 0x80) == 0 ? 1
+                               : (b & 0x40) == 0 ? 2
+                               : 4;
+        if (need(len)) n += len;
+    };
+    const auto skip_ident = [&] {
+        if (!need(1)) return;
+        const std::int64_t len = byte_at(n);
+        n += 1;
+        if (need(len)) n += len;
+    };
+    const auto skip_obname = [&] {
+        skip_uvari();               // origin
+        if (need(1)) n += 1;        // copy number
+        skip_ident();               // identifier
+    };
+    const auto fixed = [&](std::int64_t bytes) {
+        if (need(bytes)) n += bytes;
+    };
+
+    switch (fmt) {
+        case DLIS_FMT_FSHORT: fixed(DLIS_SIZEOF_FSHORT); break;
+        case DLIS_FMT_FSINGL: fixed(DLIS_SIZEOF_FSINGL); break;
+        case DLIS_FMT_FSING1: fixed(DLIS_SIZEOF_FSING1); break;
+        case DLIS_FMT_FSING2: fixed(DLIS_SIZEOF_FSING2); break;
+        case DLIS_FMT_ISINGL: fixed(DLIS_SIZEOF_ISINGL); break;
+        case DLIS_FMT_VSINGL: fixed(DLIS_SIZEOF_VSINGL); break;
+        case DLIS_FMT_FDOUBL: fixed(DLIS_SIZEOF_FDOUBL); break;
+        case DLIS_FMT_FDOUB1: fixed(DLIS_SIZEOF_FDOUB1); break;
+        case DLIS_FMT_FDOUB2: fixed(DLIS_SIZEOF_FDOUB2); break;
+        case DLIS_FMT_CSINGL: fixed(DLIS_SIZEOF_CSINGL); break;
+        case DLIS_FMT_CDOUBL: fixed(DLIS_SIZEOF_CDOUBL); break;
+        case DLIS_FMT_SSHORT: fixed(DLIS_SIZEOF_SSHORT); break;
+        case DLIS_FMT_SNORM:  fixed(DLIS_SIZEOF_SNORM);  break;
+        case DLIS_FMT_SLONG:  fixed(DLIS_SIZEOF_SLONG);  break;
+        case DLIS_FMT_USHORT: fixed(DLIS_SIZEOF_USHORT); break;
+        case DLIS_FMT_UNORM:  fixed(DLIS_SIZEOF_UNORM);  break;
+        case DLIS_FMT_ULONG:  fixed(DLIS_SIZEOF_ULONG);  break;
+        case DLIS_FMT_DTIME:  fixed(DLIS_SIZEOF_DTIME);  break;
+        case DLIS_FMT_STATUS: fixed(DLIS_SIZEOF_STATUS); break;
+
+        case DLIS_FMT_UVARI:
+        case DLIS_FMT_ORIGIN:
+            skip_uvari();
+            break;
+
+        case DLIS_FMT_IDENT:
+        case DLIS_FMT_UNITS:
+            skip_ident();
+            break;
+
+        case DLIS_FMT_ASCII: {
+            const auto before = n;
+            skip_uvari();
+            if (!fits) break;
+            std::int32_t len;
+            dlis_uvari(src + before, &len);
+            if (need(len)) n += len;
+            break;
+        }
+
+        case DLIS_FMT_OBNAME:
+            skip_obname();
+            break;
+
+        case DLIS_FMT_OBJREF:
+            skip_ident();
+            skip_obname();
+            break;
+
+        case DLIS_FMT_ATTREF:
+            skip_ident();
+            skip_obname();
+            skip_ident();
+            break;
+
+        default:
+            return DLIS_INVALID_ARGS;
+    }
+
+    if (!fits) return DLIS_TRUNCATED;
+    if (size) *size = static_cast< int >(n);
+    return DLIS_OK;
+}
+
 int dlis_pack_varsize(const char* fmt, int* src, int* dst) {
     int srcvar = 0;
     while (true) {
