@@ -117,7 +117,7 @@ class Channel(BasicObject):
 
                 # Only add the channel once if it is referenced multiple times
                 # in the same frame. This is spec violation, but not
-                # necessarily an issue. This function is far to general to
+                # necessarily an issue. This function is far too general to
                 # deal with it, so let it slide.
                 if frame not in frames:
                     frames.append(frame)

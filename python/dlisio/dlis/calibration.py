@@ -38,7 +38,7 @@ class Calibration(BasicObject):
         RP66V1 name: *MEASUREMENTS*
 
     parameters : list(Parameter)
-        Parameters containing numerical and textual information assosiated
+        Parameters containing numerical and textual information associated
         with the calibration process.
 
         RP66V1 name: *PARAMETERS*

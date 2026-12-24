@@ -4,7 +4,7 @@ from .basicobject import BasicObject
 class Unknown(BasicObject):
     """
     The unknown object is intended as a fall-back object if the
-    object-type is not recognized by dlisio, e.g. vendor spesific object types
+    object-type is not recognized by dlisio, e.g. vendor-specific object types
 
     See also
     --------

@@ -90,7 +90,7 @@ class Parameter(BasicObject):
     def values(self):
         """ Parameter values
 
-        Parameter value(s) may be scalar or array's. The size/dimensionallity
+        Parameter value(s) may be scalars or arrays. The size/dimensionality
         of each value is defined in the dimensions attribute.
 
         Each value may or may not be zoned, i.e. it is only defined in a

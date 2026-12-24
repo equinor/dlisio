@@ -7,9 +7,9 @@ from . import utils
 class Origin(BasicObject):
     """ Describes the creation of the logical file.
 
-    Origin objects is an unique indentifier for a Logical File and it
+    An Origin object is a unique identifier for a Logical File and it
     describes the circumstances under which the file was created. The Origin
-    object also spesify the Logical File's relation to a DLIS-file and to
+    object also specifies the Logical File's relation to a DLIS-file and to
     which Logical Set it belongs.
 
     A logical file may have several Origin objects, whereas the first Origin
@@ -40,7 +40,7 @@ class Origin(BasicObject):
         RP66V1 name: *FILE-NUMBER*
 
     file_type : str
-        A producer spesified File-Type that signifies the content of the
+        A producer-specified File-Type that signifies the content of the
         DLIS-file
 
         RP66V1 name: *FILE-TYPE*
@@ -67,7 +67,7 @@ class Origin(BasicObject):
         RP66V1 name: *CREATION-TIME*
 
     order_nr : str
-        An unique accounting number assosiated with the creation of the
+        A unique accounting number associated with the creation of the
         DLIS-File
 
         RP66V1 name: *ORDER-NUMBER*
@@ -83,12 +83,12 @@ class Origin(BasicObject):
         RP66V1 name: *RUN-NUMBER*
 
     well_id
-        Id of the well at which the measurements where acquired
+        Id of the well at which the measurements were acquired
 
         RP66V1 name: *WELL-ID*
 
     well_name : str
-        Name of the well at which the measurements where acquired
+        Name of the well at which the measurements were acquired
 
         RP66V1 name: *WELL-NAME*
 
