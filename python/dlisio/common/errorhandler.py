@@ -30,18 +30,18 @@ class ErrorHandler(core.error_handler):
     Many .dlis files happen to be not compliant with specification or simply
     broken. This class gives user some control over handling of such files.
 
-    When dlisio encounters a specification violation, it categories the issue
+    When dlisio encounters a specification violation, it categorises the issue
     based on the severity of the violation. Some issues are easy to ignore
-    while other might force dlisio to give up on its current task.
+    while others might force dlisio to give up on its current task.
     ErrorHandler supplies an interface for changing how dlisio reacts to
-    different violation in the file.
+    different violations in the file.
 
     Different categories are *info*, *minor*, *major* and *critical*:
 
     ======== ===================================================================
     Severity Description
     ======== ===================================================================
-    critical Any issue that forces dlisio stop its current objective prematurely
+    critical Any issue that forces dlisio to stop its current objective prematurely
              is categorised as critical.
 
              By default a critical error raises a RuntimeError.
@@ -86,13 +86,13 @@ class ErrorHandler(core.error_handler):
     This means that cases where dlisio enforces behaviour of the parsed data,
     such as object-to-object references, are out of scope for the ErrorHandler.
 
-    Please also note that ErrorHandler doesn't redefine issues categories, it
+    Please also note that ErrorHandler doesn't redefine issue categories, it
     only changes default behavior.
 
     Attributes
     ----------
     info:
-        Action for merely information message
+        Action for merely informational message
 
     minor:
         Action for minor specification violation

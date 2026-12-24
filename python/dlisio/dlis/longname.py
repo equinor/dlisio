@@ -16,7 +16,7 @@ class Longname(BasicObject):
         RP66V1 name: *GENERAL-MODIFIER*
 
     quantity : str
-        Something that is measureable E.g. the diameter of a pipe
+        Something that is measurable, e.g. the diameter of a pipe
 
         RP66V1 name: *QUANTITY*
 

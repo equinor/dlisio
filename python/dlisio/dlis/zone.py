@@ -6,8 +6,8 @@ from . import utils
 
 class Zone(BasicObject):
     """
-    A Zone objects specifies a single interval in depth or time. Other objects
-    use zones to define spesific regions in wells or time intervals where the
+    A Zone object specifies a single interval in depth or time. Other objects
+    use zones to define specific regions in wells or time intervals where the
     object data is valid.
 
     Attributes

@@ -6,8 +6,8 @@ from . import utils
 
 class Equipment(BasicObject):
     """
-    Equipment objects contains information about individual pieces of surface
-    and downhole equipment used in the acquistion of the data. Typically, tools
+    Equipment objects contain information about individual pieces of surface
+    and downhole equipment used in the acquisition of the data. Typically, tools
     (specified by the Tool object) is a composition of equipment.
 
     Attributes
@@ -34,12 +34,12 @@ class Equipment(BasicObject):
         RP66V1 name: *SERIAL-NUMBER*
 
     location : str
-        General location of equipment during acqusition
+        General location of equipment during acquisition
 
         RP66V1 name: *LOCATION*
 
     height
-        Heigth
+        Height
 
         RP66V1 name: *HEIGHT*
 
